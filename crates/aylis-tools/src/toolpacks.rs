@@ -366,10 +366,12 @@ pub(crate) fn is_sha256(s: &str) -> bool {
     s.len() == 64 && s.chars().all(|c| c.is_ascii_hexdigit())
 }
 
-/// Um caminho relativo que não sai da pasta (`a/b`, `.`, vazio).
+/// Um caminho relativo que não sai da pasta (`a/b`, `.`, vazio). A barra invertida é recusada
+/// em qualquer sistema: no Windows ela separa as pastas, e um manifesto vale para todas as
+/// plataformas.
 fn safe_relative(p: &str) -> Result<(), String> {
     let path = Path::new(p);
-    if path.components().all(|c| matches!(c, Component::Normal(_) | Component::CurDir)) && !p.contains(':') {
+    if path.components().all(|c| matches!(c, Component::Normal(_) | Component::CurDir)) && !p.contains(':') && !p.contains('\\') {
         Ok(())
     } else {
         Err(format!("caminho fora da pasta: {p:?}"))
