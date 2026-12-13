@@ -133,6 +133,57 @@ fn the_embedded_manifest_is_valid_and_complete() {
     assert_eq!(m.with_dependencies(&["cargo-ndk"]).unwrap(), ["rust", "rust-android", "android-sdk", "android-ndk", "cargo-ndk"]);
 }
 
+/// O arquivo do `cargo-ndk` (e os do `wasm-bindgen`) vem com uma pasta de cima, e o `PATH` que
+/// o pacote exporta é a pasta dele: sem o `strip`, o programa fica um nível abaixo do que o
+/// `which` procura e o Android nunca fica pronto — o pacote "instalado" e mesmo assim "falta
+/// cargo-ndk" (visto na instalação do Debian 13, 13/12).
+#[test]
+fn the_programs_stay_where_the_package_exports_them() {
+    let m = Manifest::embedded();
+    for name in ["cargo-ndk", "wasm-bindgen"] {
+        for platform in &m.packages.iter().find(|p| p.name == name).unwrap().platforms {
+            for f in &platform.files {
+                assert_eq!(f.strip, 1, "{name} ({}): {} sem o strip da pasta de cima", platform.key, f.name);
+            }
+        }
+    }
+}
+
+/// O que o manifesto manda fazer com os arquivos conta para o pacote estar instalado: mudar o
+/// `strip` (o `cargo-ndk` ficou um nível abaixo do `PATH` que ele exporta, 13/12) refaz a
+/// pasta, mesmo na mesma versão, em vez de deixar a antiga como se estivesse certa.
+#[test]
+fn a_changed_recipe_remakes_what_was_installed_before() {
+    let dir = temp("recipe");
+    let zip = zip_bytes(&[("tool-1/bin/tool.exe", b"ok")]);
+    let recipe = |strip: u64| {
+        json!({
+            "tool": {
+                "title": "Ferramenta", "version": "1.0", "install": "extract",
+                "exports": { "path": ["bin"] },
+                "platforms": { "any": { "files": [{ "name": "tool-1.0.zip", "size": zip.len(), "sha256": sha(&zip), "strip": strip }] } }
+            }
+        })
+    };
+    std::fs::create_dir_all(dir.join("pkgs")).unwrap();
+    std::fs::write(dir.join("pkgs/tool-1.0.zip"), &zip).unwrap();
+    let sources = || Sources::local(vec![dir.join("pkgs")]);
+    // Sem o `strip`, o programa fica dentro da pasta de cima: o `PATH` exportado não o acha.
+    let i = installer(&dir, manifest(recipe(0)), sources());
+    i.install(&["tool"], &Control::default(), &mut quiet()).unwrap();
+    let home = dir.join("tools/tool/1.0");
+    assert!(home.join("tool-1/bin/tool.exe").is_file() && !home.join("bin/tool.exe").is_file());
+    // Com o `strip`, a versão é a mesma, mas a receita não: instala de novo, no lugar certo.
+    let i = installer(&dir, manifest(recipe(1)), sources());
+    let done = i.install(&["tool"], &Control::default(), &mut quiet()).unwrap();
+    assert_eq!(done.len(), 1, "a receita nova refaz o pacote");
+    assert_eq!(std::fs::read(home.join("bin/tool.exe")).unwrap(), b"ok");
+    assert!(!home.join("tool-1").exists(), "a pasta de cima já não fica");
+    // E a receita que instalou agora: nada a fazer.
+    assert!(i.install(&["tool"], &Control::default(), &mut quiet()).unwrap().is_empty());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn names_and_paths_with_folders_are_refused() {
     assert!(plain_name("clangd-windows-23.1.0.zip") && plain_name("OpenJDK17U-jdk_x64_windows_hotspot_17.0.21_9.zip"));

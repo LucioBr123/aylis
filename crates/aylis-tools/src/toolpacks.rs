@@ -412,6 +412,21 @@ pub struct Installed {
     /// A pasta (num `RustTarget`, a do toolchain onde ele entrou).
     pub dir: PathBuf,
     pub platform: String,
+    /// O que o manifesto mandava fazer com os arquivos quando ele foi instalado
+    /// ([`spec_of`]): com outra receita, a pasta é refeita.
+    pub spec: String,
+}
+
+/// O que o manifesto manda fazer com os arquivos (onde cada um cai). Fica guardado com o
+/// pacote instalado: um `strip` que muda (o `cargo-ndk`, que ficou um nível abaixo do `PATH`
+/// que o pacote exporta, 13/12) refaz a pasta em vez de deixar a antiga como se estivesse
+/// certa.
+fn spec_of(p: &Package) -> String {
+    p.files
+        .iter()
+        .map(|f| format!("{}|{}|{}|{}|{}|{}", f.name, f.into, f.strip, f.prefix.as_deref().unwrap_or_default(), f.save_as.as_deref().unwrap_or_default(), f.extract))
+        .collect::<Vec<_>>()
+        .join(";")
 }
 
 fn read_registry(paths: &Paths) -> Vec<Installed> {
@@ -428,6 +443,7 @@ fn read_registry(paths: &Paths) -> Vec<Installed> {
                         version: e["version"].as_str()?.to_string(),
                         dir: PathBuf::from(e["dir"].as_str()?),
                         platform: e["platform"].as_str().unwrap_or_default().to_string(),
+                        spec: e["spec"].as_str().unwrap_or_default().to_string(),
                     })
                 })
                 .collect()
@@ -440,7 +456,7 @@ fn write_registry(paths: &Paths, list: &[Installed]) -> Result<(), String> {
     std::fs::create_dir_all(&paths.tools).map_err(|e| format!("{}: {e}", paths.tools.display()))?;
     let mut packages = Map::new();
     for i in list {
-        packages.insert(i.name.clone(), json!({ "version": i.version, "dir": i.dir.display().to_string(), "platform": i.platform }));
+        packages.insert(i.name.clone(), json!({ "version": i.version, "dir": i.dir.display().to_string(), "platform": i.platform, "spec": i.spec }));
     }
     let text = serde_json::to_string_pretty(&json!({ "aylis": 1, "packages": packages })).map_err(|e| e.to_string())? + "\n";
     let tmp = paths.tools.join(format!("installed.json.tmp-{}", std::process::id()));
@@ -576,9 +592,10 @@ impl Installer {
         Ok(done)
     }
 
-    /// Instalado na versão do manifesto, com a pasta (e os alvos do Rust) no lugar.
+    /// Instalado na versão do manifesto, com a pasta (e os alvos do Rust) no lugar e com o que
+    /// o manifesto manda fazer com os arquivos igual ao de quando ele foi instalado.
     fn current(&self, p: &Package) -> Option<Installed> {
-        let i = self.installed().into_iter().find(|i| i.name == p.name && i.version == p.version)?;
+        let i = self.installed().into_iter().find(|i| i.name == p.name && i.version == p.version && i.spec == spec_of(p))?;
         let ok = match &p.install {
             Install::RustTarget(targets) => targets.iter().all(|t| i.dir.join("lib/rustlib").join(t).is_dir()),
             _ => i.dir.is_dir(),
@@ -602,7 +619,7 @@ impl Installer {
         // Num alvo do Rust a pasta própria fica vazia (o que importa entrou no toolchain).
         let _ = std::fs::remove_dir(&base);
         let dir = result?;
-        let installed = Installed { name: p.name.clone(), version: p.version.clone(), dir, platform: platform() };
+        let installed = Installed { name: p.name.clone(), version: p.version.clone(), dir, platform: platform(), spec: spec_of(p) };
         let previous = {
             let _lock = RegistryLock::take(&self.paths)?;
             let mut list = self.installed();
