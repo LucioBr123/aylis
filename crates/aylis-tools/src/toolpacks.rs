@@ -421,12 +421,19 @@ pub struct Installed {
 /// pacote instalado: um `strip` que muda (o `cargo-ndk`, que ficou um nível abaixo do `PATH`
 /// que o pacote exporta, 13/12) refaz a pasta em vez de deixar a antiga como se estivesse
 /// certa.
+///
+/// O número na frente é o formato da extração: quando ele muda (o atalho do zip, que virava um
+/// arquivo de texto e quebrava o `clang` do NDK), o que já estava instalado é extraído de novo
+/// uma vez, do cache, e sai consertado.
+const EXTRACT_FORMAT: u32 = 2;
+
 fn spec_of(p: &Package) -> String {
-    p.files
+    let files: Vec<String> = p
+        .files
         .iter()
         .map(|f| format!("{}|{}|{}|{}|{}|{}", f.name, f.into, f.strip, f.prefix.as_deref().unwrap_or_default(), f.save_as.as_deref().unwrap_or_default(), f.extract))
-        .collect::<Vec<_>>()
-        .join(";")
+        .collect();
+    format!("{EXTRACT_FORMAT};{}", files.join(";"))
 }
 
 fn read_registry(paths: &Paths) -> Vec<Installed> {
@@ -968,6 +975,15 @@ pub(crate) fn extract(archive: &Path, to: &Path, strip: usize, prefix: Option<&s
                     std::fs::create_dir_all(&path).map_err(|e| format!("{}: {e}", path.display()))?;
                     continue;
                 }
+                // Um atalho (o `clang` → `clang-18` do zip do NDK do Android): o conteúdo da
+                // entrada é o alvo. Extraído como arquivo, virava um texto de 8 bytes e o
+                // ndk-build e o cargo falhavam com "Exec format error" (Linux, 13/12).
+                if entry.unix_mode().is_some_and(|m| m & 0o170000 == 0o120000) {
+                    let mut target = String::new();
+                    entry.read_to_string(&mut target).map_err(|e| at(format!("{}: {e}", path.display())))?;
+                    write_symlink(&path, &raw, Path::new(target.trim()), to).map_err(at)?;
+                    continue;
+                }
                 write_entry(&mut entry, &path)?;
                 #[cfg(unix)]
                 if let Some(mode) = entry.unix_mode() {
@@ -1003,20 +1019,30 @@ fn extract_tar<R: Read>(mut tar: tar::Archive<R>, to: &Path, strip: usize, prefi
             // Um atalho relativo que fica dentro da pasta (os do JDK e do Node no
             // Linux); no Windows, os pacotes não têm.
             let target = entry.link_name().map_err(|e| at(e.to_string()))?.map(|t| t.into_owned()).unwrap_or_default();
-            let inside = path.parent().map(|p| p.join(&target)).and_then(|p| normalize(&p)).is_some_and(|p| p.starts_with(to));
-            if !inside || target.is_absolute() {
-                return Err(at(format!("atalho para fora da pasta ({} → {})", raw.display(), target.display())));
-            }
-            #[cfg(unix)]
-            {
-                if let Some(parent) = path.parent() {
-                    std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-                }
-                let _ = std::fs::remove_file(&path);
-                std::os::unix::fs::symlink(&target, &path).map_err(|e| format!("{}: {e}", path.display()))?;
-            }
+            write_symlink(&path, &raw, &target, to).map_err(at)?;
         }
     }
+    Ok(())
+}
+
+/// Um atalho do pacote (`clang` → `clang-18`, no zip do NDK): o alvo tem de ficar dentro da
+/// pasta extraída. No Windows não há como criá-lo sem privilégio, e os pacotes de lá trazem os
+/// arquivos de verdade.
+fn write_symlink(path: &Path, raw: &Path, target: &Path, to: &Path) -> Result<(), String> {
+    let inside = path.parent().map(|p| p.join(target)).and_then(|p| normalize(&p)).is_some_and(|p| p.starts_with(to));
+    if !inside || target.is_absolute() {
+        return Err(format!("atalho para fora da pasta ({} → {})", raw.display(), target.display()));
+    }
+    #[cfg(unix)]
+    {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let _ = std::fs::remove_file(path);
+        std::os::unix::fs::symlink(target, path).map_err(|e| format!("{}: {e}", path.display()))?;
+    }
+    #[cfg(not(unix))]
+    let _ = path;
     Ok(())
 }
 

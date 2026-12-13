@@ -33,6 +33,23 @@ fn zip_bytes(entries: &[(&str, &[u8])]) -> Vec<u8> {
     buf.into_inner()
 }
 
+/// Um zip com um atalho (`link` → `target`), como o do NDK do Android: a entrada é do tipo
+/// `S_IFLNK` e o conteúdo dela é o alvo.
+fn zip_with_symlink(entries: &[(&str, &[u8])], link: (&str, &str)) -> Vec<u8> {
+    let mut buf = std::io::Cursor::new(Vec::new());
+    let mut zip = zip::ZipWriter::new(&mut buf);
+    for (name, data) in entries {
+        zip.start_file(*name, zip::write::SimpleFileOptions::default()).unwrap();
+        zip.write_all(data).unwrap();
+    }
+    // `unix_permissions` só guarda os bits de permissão: o tipo vai nos atributos externos.
+    let options = zip::write::SimpleFileOptions::default().external_attributes(0o120777 << 16);
+    zip.start_file(link.0, options).unwrap();
+    zip.write_all(link.1.as_bytes()).unwrap();
+    zip.finish().unwrap();
+    buf.into_inner()
+}
+
 fn tar_gz_bytes(entries: &[(&str, &[u8])]) -> Vec<u8> {
     let gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
     let mut tar = tar::Builder::new(gz);
@@ -182,6 +199,27 @@ fn a_changed_recipe_remakes_what_was_installed_before() {
     // E a receita que instalou agora: nada a fazer.
     assert!(i.install(&["tool"], &Control::default(), &mut quiet()).unwrap().is_empty());
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// O atalho dentro do zip: o NDK do Android traz o `clang` como atalho para o `clang-18`.
+/// Extraído como arquivo, virava um texto de 8 bytes e a compilação para o Android parava com
+/// "Exec format error" (Linux, 13/12).
+#[test]
+#[cfg(unix)]
+fn a_symlink_inside_the_zip_stays_a_symlink() {
+    let dir = temp("zipsymlink");
+    let zip = zip_with_symlink(&[("ndk/bin/clang-18", b"binario")], ("ndk/bin/clang", "clang-18"));
+    std::fs::write(dir.join("ndk.zip"), &zip).unwrap();
+    extract(&dir.join("ndk.zip"), &dir.join("s"), 1, None, &Control::default()).unwrap();
+    let link = dir.join("s/bin/clang");
+    assert_eq!(std::fs::read_link(&link).unwrap(), Path::new("clang-18"));
+    assert_eq!(std::fs::read(&link).unwrap(), b"binario", "o atalho abre o arquivo de verdade");
+    // Um atalho para fora da pasta é recusado, como no tar.
+    let fora = zip_with_symlink(&[("ndk/bin/clang-18", b"x")], ("ndk/bin/clang", "../../fora"));
+    std::fs::write(dir.join("fora.zip"), &fora).unwrap();
+    let err = extract(&dir.join("fora.zip"), &dir.join("f"), 1, None, &Control::default()).unwrap_err();
+    assert!(err.contains("fora da pasta"), "{err}");
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
